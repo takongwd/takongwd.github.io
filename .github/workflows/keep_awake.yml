@@ -2,27 +2,62 @@ name: Keep Supabase Awake
 
 on:
   schedule:
-    - cron: '0 * * * *' # Runs automatically every 1 hour (at minute 0)
-  workflow_dispatch: # Allows you to manually trigger it from the GitHub Actions tab
+    - cron: '15 */6 * * *' # Runs every 6 hours (at :15 to avoid GitHub top-of-hour queue drops)
+  workflow_dispatch: # Allows manual trigger from the GitHub Actions tab
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - '.github/workflows/keep_awake.yml'
+
+permissions:
+  contents: write
 
 jobs:
   keep-awake:
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
       - name: Send Ping Query to Supabase
         run: |
-          if [ -z "${{ secrets.VITE_SUPABASE_URL }}" ] || [ -z "${{ secrets.VITE_SUPABASE_ANON_KEY }}" ]; then
-            echo "Error: VITE_SUPABASE_URL or VITE_SUPABASE_ANON_KEY secret is not configured in this repository."
+          SUPABASE_URL="${{ secrets.VITE_SUPABASE_URL }}"
+          SUPABASE_KEY="${{ secrets.VITE_SUPABASE_ANON_KEY }}"
+
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_KEY" ]; then
+            echo "Error: VITE_SUPABASE_URL or VITE_SUPABASE_ANON_KEY secret is not configured."
             exit 1
           fi
-          
+
           echo "Pinging Supabase database to keep it active..."
-          response=$(curl -s -o /dev/null -w "%{http_code}" -X GET "${{ secrets.VITE_SUPABASE_URL }}/rest/v1/albums?select=id&limit=1" \
-            -H "apikey: ${{ secrets.VITE_SUPABASE_ANON_KEY }}" \
-            -H "Authorization: Bearer ${{ secrets.VITE_SUPABASE_ANON_KEY }}")
-          
-          if [ "$response" -eq 200 ] || [ "$response" -eq 206 ] || [ "$response" -eq 401 ]; then
+          response=$(curl -s -o /dev/null -w "%{http_code}" -X GET "${SUPABASE_URL}/rest/v1/albums?select=id&limit=1" \
+            -H "apikey: ${SUPABASE_KEY}" \
+            -H "Authorization: Bearer ${SUPABASE_KEY}")
+
+          if [ "$response" -eq 200 ] || [ "$response" -eq 206 ]; then
             echo "Successfully connected to Supabase (HTTP $response). Database is active!"
           else
-            echo "Warning: Received HTTP status code $response from Supabase."
+            echo "Error: Unexpected HTTP status code $response from Supabase."
+            exit 1
+          fi
+
+      - name: Prevent GitHub 60-Day Schedule Auto-Disable
+        run: |
+          last_commit_ts=$(git log -1 --format=%ct)
+          now_ts=$(date +%s)
+          days_idle=$(( (now_ts - last_commit_ts) / 86400 ))
+          echo "Days since last repository commit: ${days_idle}"
+
+          if [ "$days_idle" -ge 45 ]; then
+            echo "Repository idle >= 45 days. Creating keepalive commit so GitHub does not disable scheduled workflows..."
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "chore: keep scheduled Supabase workflow active"
+            git push
+          else
+            echo "No keepalive commit needed (< 45 days)."
           fi
