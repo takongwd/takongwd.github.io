@@ -747,7 +747,28 @@ export const mapSettingsToDb = (settings: Partial<AppDataContextType['settings']
   ...(settings.promoPopupPkg2Desc !== undefined && { promo_popup_pkg2_desc: settings.promoPopupPkg2Desc })
 });
 
-export const CURRENT_APP_VERSION = '1.3.1';
+export const CURRENT_APP_VERSION = '1.3.2';
+
+const PORTFOLIO_STORAGE_MARKER = '/storage/v1/object/public/portfolio/';
+
+const extractPortfolioStoragePath = (url?: string): string | null => {
+  if (!url) return null;
+  const idx = url.indexOf(PORTFOLIO_STORAGE_MARKER);
+  if (idx === -1) return null;
+  return decodeURIComponent(url.slice(idx + PORTFOLIO_STORAGE_MARKER.length));
+};
+
+// Safe helper to save to localStorage without throwing on QuotaExceededError
+const saveLocal = (key: string, data: any) => {
+  try {
+    localStorage.setItem(key, JSON.stringify(data));
+  } catch (e) {
+    console.warn(`Failed to save ${key} to localStorage (QuotaExceeded?). Ignoring as Supabase is the source of truth.`, e);
+    if (key === 'wedding_photos') {
+      localStorage.removeItem('wedding_photos');
+    }
+  }
+};
 
 export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   // Check Supabase configurations (Stub for future extension if user fills in variables)
@@ -862,7 +883,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
           if (!error && data) {
             const fresh = mapSettingsFromDb(data);
             setSettings({ ...fresh });
-            localStorage.setItem('wedding_settings', JSON.stringify(fresh));
+            saveLocal('wedding_settings', fresh);
             console.log('✅ Settings fetched immediately:', fresh.heroBackgroundUrl);
           }
         } catch (e) {
@@ -892,7 +913,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
             if (!error && data) {
               const fresh = mapSettingsFromDb(data);
               setSettings({ ...fresh });
-              localStorage.setItem('wedding_settings', JSON.stringify(fresh));
+              saveLocal('wedding_settings', fresh);
             }
           } catch (e) {
             console.error('Visibility refresh error:', e);
@@ -952,7 +973,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
         if (albumsData) {
           setAlbums(loadedAlbums);
-          localStorage.setItem('wedding_albums', JSON.stringify(loadedAlbums));
+          saveLocal('wedding_albums', loadedAlbums);
         } else {
           const cached = localStorage.getItem('wedding_albums');
           setAlbums(prev => (prev.length > 0 && prev !== DEFAULT_ALBUMS) ? prev : (cached ? JSON.parse(cached) : DEFAULT_ALBUMS));
@@ -970,7 +991,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
         if (photosData) {
           setPhotos(loadedPhotos);
-          localStorage.setItem('wedding_photos', JSON.stringify(loadedPhotos));
+          saveLocal('wedding_photos', loadedPhotos);
         } else {
           const cached = localStorage.getItem('wedding_photos');
           setPhotos(prev => (prev.length > 0 && prev !== DEFAULT_PHOTOS) ? prev : (cached ? JSON.parse(cached) : DEFAULT_PHOTOS));
@@ -987,7 +1008,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
         if (packagesData) {
           setPricingPackages(loadedPackages);
-          localStorage.setItem('wedding_packages', JSON.stringify(loadedPackages));
+          saveLocal('wedding_packages', loadedPackages);
         } else {
           const cached = localStorage.getItem('wedding_packages');
           setPricingPackages(prev => (prev.length > 0 && prev !== DEFAULT_PACKAGES) ? prev : (cached ? JSON.parse(cached) : DEFAULT_PACKAGES));
@@ -1000,7 +1021,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (bookingsData) {
           const loadedBookings = bookingsData.map(mapBookingFromDb);
           setBookings(loadedBookings);
-          localStorage.setItem('wedding_bookings', JSON.stringify(loadedBookings));
+          saveLocal('wedding_bookings', loadedBookings);
           console.log(`✅ Bookings loaded: ${loadedBookings.length}`);
         } else {
           const cached = localStorage.getItem('wedding_bookings');
@@ -1014,7 +1035,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (settingsData) {
           const mappedSettings = mapSettingsFromDb(settingsData);
           setSettings({ ...mappedSettings });
-          localStorage.setItem('wedding_settings', JSON.stringify(mappedSettings));
+          saveLocal('wedding_settings', mappedSettings);
         } else {
           const cached = localStorage.getItem('wedding_settings');
           setSettings(prev => prev !== DEFAULT_SETTINGS ? prev : (cached ? JSON.parse(cached) : DEFAULT_SETTINGS));
@@ -1169,19 +1190,6 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   };
 
-  // Helper to save to local storage
-  const saveLocal = (key: string, data: any) => {
-    try {
-      localStorage.setItem(key, JSON.stringify(data));
-    } catch (e) {
-      console.warn(`Failed to save ${key} to localStorage (QuotaExceeded?). Ignoring as Supabase is the source of truth.`, e);
-      // Optional: if it's photos and we hit a limit, we can clear it to free space
-      if (key === 'wedding_photos') {
-        localStorage.removeItem('wedding_photos');
-      }
-    }
-  };
-
   // Album CRUDS
   const addAlbum = async (title: string, description: string, coverUrl: string) => {
     const newAlbum: Album = {
@@ -1225,9 +1233,24 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   };
 
   const deleteAlbum = async (id: string) => {
+    const targetAlbum = albums.find(a => a.id === id);
+    const albumPhotos = photos.filter(p => p.albumId === id);
+
     if (isSupabaseMode) {
       const { error } = await supabase.from('albums').delete().eq('id', id);
       if (error) throw error;
+
+      // Clean up Storage objects belonging exclusively to this album
+      const storagePaths = [
+        extractPortfolioStoragePath(targetAlbum?.coverUrl),
+        ...albumPhotos.map(p => extractPortfolioStoragePath(p.url)),
+      ].filter((p): p is string => !!p && p !== extractPortfolioStoragePath(settings.heroBackgroundUrl));
+
+      if (storagePaths.length > 0) {
+        supabase.storage.from('portfolio').remove(storagePaths).catch(e => {
+          console.warn('Non-blocking storage cleanup warning:', e);
+        });
+      }
     }
 
     const updatedAlbums = albums.filter(a => a.id !== id);
@@ -1256,9 +1279,9 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         url: p.url,
         created_at: p.createdAt
       }));
-      // Mobile base64 images can create huge payloads that exceed Supabase/PostgREST limits.
-      // We chunk the inserts (e.g. 2 at a time) to prevent "Failed to save photos" errors on mobile.
-      const chunkSize = 2;
+      // Storage URLs are tiny (~120 bytes), so batch 50 at once; fallback to 2 only if a raw data: URI was pasted
+      const hasBase64 = dbPhotos.some(p => p.url.startsWith('data:'));
+      const chunkSize = hasBase64 ? 2 : 50;
       for (let i = 0; i < dbPhotos.length; i += chunkSize) {
         const chunk = dbPhotos.slice(i, i + chunkSize);
         const { error } = await supabase.from('photos').insert(chunk);
@@ -1276,9 +1299,21 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
   };
 
   const deletePhoto = async (id: string) => {
+    const targetPhoto = photos.find(p => p.id === id);
+
     if (isSupabaseMode) {
       const { error } = await supabase.from('photos').delete().eq('id', id);
       if (error) throw error;
+
+      const storagePath = extractPortfolioStoragePath(targetPhoto?.url);
+      const isUsedElsewhere =
+        targetPhoto?.url === settings.heroBackgroundUrl ||
+        albums.some(a => a.coverUrl === targetPhoto?.url);
+      if (storagePath && !isUsedElsewhere) {
+        supabase.storage.from('portfolio').remove([storagePath]).catch(e => {
+          console.warn('Non-blocking storage cleanup warning:', e);
+        });
+      }
     }
 
     const updated = photos.filter(p => p.id !== id);

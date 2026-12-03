@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useAppData } from '../context/AppDataContext';
 import type { Album, PricingPackage } from '../context/AppDataContext';
+import { supabase } from '../utils/supabaseClient';
 import { useNavigate } from 'react-router-dom';
 import { Navbar } from '../components/Navbar';
 import { 
@@ -32,7 +33,7 @@ const ensureLeadingSlash = (url: string) => {
 
 export const AdminDashboard: React.FC = () => {
   const { 
-    albums, photos, pricingPackages, settings, bookings, isAdminAuthenticated, adminLogout,
+    albums, photos, pricingPackages, settings, bookings, isAdminAuthenticated, isSupabaseMode, adminLogout,
     addAlbum, updateAlbum, deleteAlbum, addPhotos, deletePhoto, reorderPhotos,
     addPackage, updatePackage, deletePackage, reorderPackages, updateSettings,
     updateBookingStatus, deleteBooking, visitorCount, fetchVisitorCount, appVersion
@@ -55,29 +56,34 @@ export const AdminDashboard: React.FC = () => {
   const [uploadProgress, setUploadProgress] = useState<string | null>(null);
   const [pendingPhotos, setPendingPhotos] = useState<string[]>([]);
 
-  // Image Compression helper (reduces files to max 1200px and 0.75 quality)
-  const compressAndReadFile = (file: File): Promise<string> => {
+  // Compress image on canvas and return a binary Blob (plus fallback dataURL for offline mode)
+  const compressImageFile = (
+    file: File,
+    maxDim = 1400,
+    quality = 0.80,
+    keepPng = false
+  ): Promise<{ blob: Blob; mimeType: string; ext: string; fallbackDataUrl?: string }> => {
     return new Promise((resolve, reject) => {
+      const objectUrl = URL.createObjectURL(file);
       const img = new Image();
-      img.src = URL.createObjectURL(file);
       img.onload = () => {
+        URL.revokeObjectURL(objectUrl);
         const canvas = document.createElement('canvas');
         let width = img.width;
         let height = img.height;
-        
-        const MAX_DIM = 1200;
+
         if (width > height) {
-          if (width > MAX_DIM) {
-            height = Math.round((height * MAX_DIM) / width);
-            width = MAX_DIM;
+          if (width > maxDim) {
+            height = Math.round((height * maxDim) / width);
+            width = maxDim;
           }
         } else {
-          if (height > MAX_DIM) {
-            width = Math.round((width * MAX_DIM) / height);
-            height = MAX_DIM;
+          if (height > maxDim) {
+            width = Math.round((width * maxDim) / height);
+            height = maxDim;
           }
         }
-        
+
         canvas.width = width;
         canvas.height = height;
         const ctx = canvas.getContext('2d');
@@ -86,56 +92,120 @@ export const AdminDashboard: React.FC = () => {
           return;
         }
         ctx.drawImage(img, 0, 0, width, height);
-        
-        const compressedBase64 = canvas.toDataURL('image/jpeg', 0.75);
-        URL.revokeObjectURL(img.src);
-        resolve(compressedBase64);
+
+        const usePng = keepPng && file.type === 'image/png';
+        const mimeType = usePng ? 'image/png' : 'image/jpeg';
+        const ext = usePng ? 'png' : 'jpg';
+
+        if (!isSupabaseMode) {
+          const fallbackDataUrl = canvas.toDataURL(mimeType, quality);
+          resolve({ blob: new Blob(), mimeType, ext, fallbackDataUrl });
+          return;
+        }
+
+        canvas.toBlob(
+          (blob) => {
+            if (!blob) {
+              reject(new Error('Failed to encode compressed image blob'));
+              return;
+            }
+            resolve({ blob, mimeType, ext });
+          },
+          mimeType,
+          quality
+        );
       };
       img.onerror = (err) => {
-        URL.revokeObjectURL(img.src);
+        URL.revokeObjectURL(objectUrl);
         reject(err);
       };
+      img.src = objectUrl;
     });
+  };
+
+  // Compress and upload directly to public Supabase Storage ('portfolio' bucket)
+  const uploadOptimizedImage = async (
+    file: File,
+    folder: string,
+    maxDim = 1400,
+    quality = 0.80,
+    keepPng = false
+  ): Promise<string> => {
+    const { blob, mimeType, ext, fallbackDataUrl } = await compressImageFile(file, maxDim, quality, keepPng);
+    if (!isSupabaseMode) {
+      return fallbackDataUrl || '';
+    }
+
+    const cleanFolder = folder.replace(/[^a-zA-Z0-9/_-]/g, '_');
+    const rand = Math.random().toString(36).slice(2, 8);
+    const storagePath = `${cleanFolder}/${Date.now()}-${rand}.${ext}`;
+
+    const { error } = await supabase.storage
+      .from('portfolio')
+      .upload(storagePath, blob, {
+        contentType: mimeType,
+        cacheControl: '31536000',
+        upsert: false,
+      });
+
+    if (error) {
+      throw new Error(`Storage upload failed: ${error.message}`);
+    }
+
+    const { data } = supabase.storage.from('portfolio').getPublicUrl(storagePath);
+    return data.publicUrl;
   };
 
   const handleSingleFileUpload = async (
     e: React.ChangeEvent<HTMLInputElement>,
-    callback: (base64: string) => void
+    callback: (url: string) => void,
+    folder = 'covers',
+    maxDim = 1400,
+    quality = 0.80,
+    keepPng = false
   ) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
-    setUploadProgress('Compressing and optimizing cover image...');
+    setUploadProgress('Compressing and uploading image to cloud storage...');
     try {
-      const compressed = await compressAndReadFile(file);
-      callback(compressed);
-    } catch (err) {
+      const uploadedUrl = await uploadOptimizedImage(file, folder, maxDim, quality, keepPng);
+      callback(uploadedUrl);
+    } catch (err: any) {
       console.error(err);
-      alert('Failed to compress image');
+      alert('Failed to upload image: ' + (err?.message || 'Please ensure you are signed in as Admin.'));
     } finally {
       setUploadProgress(null);
     }
   };
 
   const handlePhotoFilesSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
+    const fileList = e.target.files;
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList);
+    e.target.value = '';
 
-    setUploadProgress(`Processing 0 of ${files.length} images...`);
-    const compressedList: string[] = [];
+    setUploadProgress(`Uploading 0 of ${files.length} images...`);
+    const uploadedUrls: string[] = [];
+    const folder = `albums/${selectedAlbumId || 'general'}`;
 
     for (let i = 0; i < files.length; i++) {
       try {
-        setUploadProgress(`Compressing and optimizing image ${i + 1} of ${files.length}...`);
-        const compressed = await compressAndReadFile(files[i]);
-        compressedList.push(compressed);
-      } catch (err) {
-        console.error('Error compressing image:', err);
+        setUploadProgress(`Compressing & uploading image ${i + 1} of ${files.length}...`);
+        const url = await uploadOptimizedImage(files[i], folder, 1400, 0.80);
+        uploadedUrls.push(url);
+      } catch (err: any) {
+        console.error('Error uploading image:', err);
+        alert(`Failed to upload image ${i + 1}: ${err?.message || err}`);
+        break;
       }
     }
 
     setUploadProgress(null);
-    setPendingPhotos(prev => [...prev, ...compressedList]);
+    if (uploadedUrls.length > 0) {
+      setPendingPhotos(prev => [...prev, ...uploadedUrls]);
+    }
   };
 
   // --- Sub-State for Album CRUD ---
@@ -849,7 +919,7 @@ export const AdminDashboard: React.FC = () => {
                         />
                       </div>
                       <div>
-                        <label className="block text-[9px] uppercase tracking-widest text-dark-text-muted font-bold mb-2">Cover Photo URL / Base64</label>
+                        <label className="block text-[9px] uppercase tracking-widest text-dark-text-muted font-bold mb-2">Cover Photo URL / Upload</label>
                         <div className="flex gap-2">
                           <input
                             type="text"
@@ -863,7 +933,7 @@ export const AdminDashboard: React.FC = () => {
                             <input
                               type="file"
                               accept="image/*"
-                              onChange={e => handleSingleFileUpload(e, setAlbumCover)}
+                              onChange={e => handleSingleFileUpload(e, setAlbumCover, 'covers')}
                               className="hidden"
                             />
                           </label>
@@ -1292,7 +1362,7 @@ export const AdminDashboard: React.FC = () => {
                               <input
                                 type="file"
                                 accept="image/*"
-                                onChange={e => handleSingleFileUpload(e, setHeroBgUrl)}
+                                onChange={e => handleSingleFileUpload(e, setHeroBgUrl, 'settings/hero', 1920, 0.85)}
                                 className="hidden"
                               />
                             </label>
@@ -1470,7 +1540,7 @@ export const AdminDashboard: React.FC = () => {
                           <input
                             type="file"
                             accept="image/*"
-                            onChange={e => handleSingleFileUpload(e, setQrCodeUrl)}
+                            onChange={e => handleSingleFileUpload(e, setQrCodeUrl, 'settings/qr', 1000, 0.92, true)}
                             className="hidden"
                           />
                         </label>
