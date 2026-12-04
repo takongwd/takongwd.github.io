@@ -11,6 +11,9 @@ node_modules
 dist
 dist-ssr
 *.local
+*.local.*
+*credentials*
+diagnostic_output.txt
 
 # Editor directories and files
 .vscode/*

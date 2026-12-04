@@ -589,9 +589,9 @@ const DEFAULT_SETTINGS = {
   bankAccountNumber: '010-12-00-01234567-001',
   heroBackgroundUrl: 'albums/pre-wedding-tor-kar-ning/1.jpg',
   featuredAlbumId: 'album-pre-wedding-tor-kar-ning',
-  telegramNotificationsEnabled: true,
-  telegramBotToken: '8858034262:AAHS7Bwe2cmuO13AnlImq3epVzA4Xa8pzjg',
-  telegramChatId: '2103336105',
+  telegramNotificationsEnabled: false,
+  telegramBotToken: '',
+  telegramChatId: '',
   promoPopupEnabled: true,
   promoPopupTitle: 'ໂປຣໂມຊັ່ນຖ່າຍຮູບແຕ່ງງານ 2026',
   promoPopupPkg1Name: 'ແພັກເກດ ECONOMY (ເນັ້ນຄວາມປະຢັດ)',
@@ -684,15 +684,15 @@ export const mapPackageToDb = (pkg: Partial<PricingPackage>) => ({
 
 export const mapBookingFromDb = (row: any): Booking => ({
   id: row.id,
-  clientName: row.client_name,
+  clientName: row.client_name || '',
   clientEmail: '', // Email is not used in the form
-  clientPhone: row.client_phone,
+  clientPhone: row.client_phone || '',
   bookingDate: row.booking_date,
   packageName: row.package_name,
   customDetails: row.custom_details,
   customBudget: row.custom_budget,
   status: row.status as 'pending' | 'confirmed' | 'cancelled',
-  createdAt: row.created_at
+  createdAt: row.created_at || new Date().toISOString()
 });
 
 export const mapSettingsFromDb = (row: any) => ({
@@ -747,7 +747,33 @@ export const mapSettingsToDb = (settings: Partial<AppDataContextType['settings']
   ...(settings.promoPopupPkg2Desc !== undefined && { promo_popup_pkg2_desc: settings.promoPopupPkg2Desc })
 });
 
-export const CURRENT_APP_VERSION = '1.3.2';
+export const CURRENT_APP_VERSION = '1.3.3';
+
+const PUBLIC_SETTINGS_COLUMNS = [
+  'id',
+  'promotion_text',
+  'qr_code_url',
+  'whatsapp_number',
+  'facebook_page_url',
+  'bank_name',
+  'bank_account_name',
+  'bank_account_number',
+  'hero_background_url',
+  'featured_album_id',
+  'updated_at',
+  'promo_popup_enabled',
+  'promo_popup_title',
+  'promo_popup_pkg1_name',
+  'promo_popup_pkg1_price',
+  'promo_popup_pkg1_orig_price',
+  'promo_popup_pkg1_desc',
+  'promo_popup_pkg2_name',
+  'promo_popup_pkg2_price',
+  'promo_popup_pkg2_orig_price',
+  'promo_popup_pkg2_desc'
+].join(', ');
+
+const PUBLIC_BOOKINGS_COLUMNS = 'id, booking_date, status';
 
 const PORTFOLIO_STORAGE_MARKER = '/storage/v1/object/public/portfolio/';
 
@@ -878,8 +904,10 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       // This guarantees hero cover & featured album are always current on every device
       (async () => {
         try {
+          const { data: { session } } = await supabase.auth.getSession();
+          const settingsCols = session ? '*' : PUBLIC_SETTINGS_COLUMNS;
           const { data, error } = await supabase
-            .from('settings').select('*').eq('id', 1).maybeSingle();
+            .from('settings').select(settingsCols).eq('id', 1).maybeSingle();
           if (!error && data) {
             const fresh = mapSettingsFromDb(data);
             setSettings({ ...fresh });
@@ -909,7 +937,9 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
         if (document.visibilityState === 'visible') {
           console.log('📱 Tab became active. Fetching latest settings from Supabase...');
           try {
-            const { data, error } = await supabase.from('settings').select('*').eq('id', 1).maybeSingle();
+            const { data: { session } } = await supabase.auth.getSession();
+            const settingsCols = session ? '*' : PUBLIC_SETTINGS_COLUMNS;
+            const { data, error } = await supabase.from('settings').select(settingsCols).eq('id', 1).maybeSingle();
             if (!error && data) {
               const fresh = mapSettingsFromDb(data);
               setSettings({ ...fresh });
@@ -941,6 +971,11 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const loadSupabaseData = async (_isAuthenticatedAdmin?: boolean) => {
     try {
+      const { data: { session } } = await supabase.auth.getSession();
+      const isAdmin = _isAuthenticatedAdmin ?? !!session;
+      const bookingsCols = isAdmin ? '*' : PUBLIC_BOOKINGS_COLUMNS;
+      const settingsCols = isAdmin ? '*' : PUBLIC_SETTINGS_COLUMNS;
+
       const fetchWithFallback = async (fetcher: () => any) => {
         try {
           const res = await fetcher();
@@ -1017,7 +1052,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       });
 
       // 4. Process Bookings
-      fetchWithFallback(() => supabase.from('bookings').select('*').order('booking_date', { ascending: true })).then(bookingsData => {
+      fetchWithFallback(() => supabase.from('bookings').select(bookingsCols).order('booking_date', { ascending: true })).then(bookingsData => {
         if (bookingsData) {
           const loadedBookings = bookingsData.map(mapBookingFromDb);
           setBookings(loadedBookings);
@@ -1031,7 +1066,7 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       });
 
       // 5. Process Settings
-      fetchWithFallback(() => supabase.from('settings').select('*').eq('id', 1).maybeSingle()).then(settingsData => {
+      fetchWithFallback(() => supabase.from('settings').select(settingsCols).eq('id', 1).maybeSingle()).then(settingsData => {
         if (settingsData) {
           const mappedSettings = mapSettingsFromDb(settingsData);
           setSettings({ ...mappedSettings });
@@ -1143,18 +1178,6 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
       // Migration: inject default hero background url if missing
       if (!parsed.heroBackgroundUrl) {
         parsed.heroBackgroundUrl = 'albums/pre-wedding-tor-kar-ning/1.jpg';
-        needsUpdate = true;
-      }
-      // Migration: inject Telegram settings if missing or empty
-      if (
-        parsed.telegramNotificationsEnabled === undefined ||
-        !parsed.telegramBotToken ||
-        !parsed.telegramChatId ||
-        parsed.telegramChatId.includes('@')
-      ) {
-        parsed.telegramNotificationsEnabled = true;
-        parsed.telegramBotToken = '8858034262:AAHS7Bwe2cmuO13AnlImq3epVzA4Xa8pzjg';
-        parsed.telegramChatId = '2103336105';
         needsUpdate = true;
       }
       // Migration: inject promo popup defaults if missing
@@ -1460,55 +1483,28 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setBookings(updated);
     saveLocal('wedding_bookings', updated);
 
-    // Send Telegram Notification asynchronously if enabled
-    console.log('Telegram Alert Check:', {
-      enabled: settings.telegramNotificationsEnabled,
-      hasToken: !!settings.telegramBotToken,
-      hasChatId: !!settings.telegramChatId
-    });
+    // Note: In Supabase mode, a secure PostgreSQL AFTER INSERT trigger (pg_net) sends the
+    // Telegram alert server-side so telegram_bot_token is never exposed to public browsers.
+    if (!isSupabaseMode) {
+      const token = settings.telegramBotToken?.trim();
+      const chatId = settings.telegramChatId?.trim();
+      if (settings.telegramNotificationsEnabled && token && chatId) {
+        let message = `<b>🔔 ມີການຈອງຄິວໃໝ່! (New Booking)</b>\n\n` +
+          `👤 <b>ຊື່ລູກຄ້າ:</b> ${newBooking.clientName}\n` +
+          `📞 <b>ເບີໂທ:</b> ${newBooking.clientPhone}\n` +
+          `📅 <b>ວັນທີຈອງ:</b> ${newBooking.bookingDate}\n` +
+          `📦 <b>ແພັກເກດ:</b> ${newBooking.packageName || 'ບໍ່ໄດ້ລະບຸ'}\n`;
+        if (newBooking.customDetails) message += `📝 <b>ລາຍລະອຽດງານ:</b> ${newBooking.customDetails}\n`;
+        if (newBooking.customBudget) message += `💰 <b>ງົບປະມານສະເໜີ:</b> ${newBooking.customBudget}\n`;
+        message += `⏰ <b>ເວລາບັນທຶກ:</b> ${new Date(newBooking.createdAt).toLocaleString('lo-LA', { timeZone: 'Asia/Vientiane' })}\n\n` +
+          `<i>📱 ກະລຸນາກວດສອບໃນລະບົບ Admin Dashboard</i>`;
 
-    const token = settings.telegramBotToken?.trim();
-    const chatId = settings.telegramChatId?.trim();
-
-    if (settings.telegramNotificationsEnabled && token && chatId) {
-      let message = `<b>🔔 ມີການຈອງຄິວໃໝ່! (New Booking)</b>\n\n` +
-        `👤 <b>ຊື່ລູກຄ້າ:</b> ${newBooking.clientName}\n` +
-        `📞 <b>ເບີໂທ:</b> ${newBooking.clientPhone}\n` +
-        `📅 <b>ວັນທີຈອງ:</b> ${newBooking.bookingDate}\n` +
-        `📦 <b>ແພັກເກດ:</b> ${newBooking.packageName || 'ບໍ່ໄດ້ລະບຸ'}\n`;
-
-      if (newBooking.customDetails) {
-        message += `📝 <b>ລາຍລະອຽດງານ:</b> ${newBooking.customDetails}\n`;
+        fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ chat_id: chatId, text: message, parse_mode: 'HTML' }),
+        }).catch(err => console.error('Offline Telegram notification error:', err));
       }
-      if (newBooking.customBudget) {
-        message += `💰 <b>ງົບປະມານສະເໜີ:</b> ${newBooking.customBudget}\n`;
-      }
-
-      message += `⏰ <b>ເວລາບັນທຶກ:</b> ${new Date(newBooking.createdAt).toLocaleString('lo-LA', { timeZone: 'Asia/Vientiane' })}\n\n` +
-        `<i>📱 ກະລຸນາກວດສອບໃນລະບົບ Admin Dashboard</i>`;
-
-      fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          chat_id: chatId,
-          text: message,
-          parse_mode: 'HTML',
-        }),
-      })
-      .then(async (response) => {
-        if (!response.ok) {
-          const errData = await response.json().catch(() => ({}));
-          console.error('Telegram API error response:', response.status, errData);
-        } else {
-          console.log('Telegram alert sent successfully!');
-        }
-      })
-      .catch((err) => {
-        console.error('Failed to send Telegram notification request:', err);
-      });
     }
 
     return newBooking;
@@ -1583,6 +1579,8 @@ export const AppDataProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
     setIsAdminAuthenticated(false);
     localStorage.removeItem('wedding_admin_auth');
+    localStorage.removeItem('wedding_bookings');
+    localStorage.removeItem('wedding_settings');
     if (isSupabaseMode) {
       await loadSupabaseData(false);
     }
